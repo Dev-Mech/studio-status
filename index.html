@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Studio status</title>
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#f6f7f9,#111418);--card:light-dark(#fff,#1a1e24);--ink:light-dark(#1b1f24,#e6e8eb);
+--mute:light-dark(#5f6670,#9aa1ab);--line:light-dark(#e2e5e9,#2a3038);
+--ok:light-dark(#1f8a4c,#4cc283);--bad:light-dark(#c62f2f,#ff6b6b);--run:light-dark(#b7791f,#f0b44c);--idle:light-dark(#8a929c,#6b737d)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:760px;margin:0 auto;padding:16px 16px 48px}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:22px;margin:0;flex:1}
+h2{font-size:15px;margin:28px 0 8px;color:var(--mute);font-weight:600}
+button{font:inherit;font-size:15px;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--run);outline-offset:2px}
+.mute{color:var(--mute);font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px}
+.banner{padding:14px 16px;margin-bottom:8px;border-left:4px solid var(--idle)}
+.banner.ok{border-left-color:var(--ok)}.banner.bad{border-left-color:var(--bad)}.banner.run{border-left-color:var(--run)}
+.banner b{display:block;font-size:17px}
+.row{display:grid;grid-template-columns:14px minmax(0,1fr) auto;gap:4px 12px;padding:12px 16px;border-top:1px solid var(--line);align-items:start;color:inherit;text-decoration:none}
+.row:first-child{border-top:0}
+.dot{width:12px;height:12px;border-radius:50%;margin-top:6px;background:var(--idle)}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}
+.dot.run{background:var(--run);animation:p 1.2s ease-in-out infinite}
+@keyframes p{50%{opacity:.35}}
+@media(prefers-reduced-motion:reduce){.dot.run{animation:none}}
+.name{font-weight:600}
+.sub{color:var(--mute);font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.when{color:var(--mute);font-size:14px;text-align:right;white-space:nowrap}
+.fail{grid-column:2/4;font-size:14px;color:var(--bad)}
+.branch{padding:10px 16px 0;font-size:14px;font-weight:600}
+.branch+.row{border-top:0}
+.group{border-top:1px solid var(--line)}.group:first-child{border-top:0}
+form{display:grid;gap:12px;padding:16px}
+label{font-size:14px;font-weight:600}
+input{font:inherit;font-size:16px;width:100%;min-height:44px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.err{color:var(--bad);font-size:14px;padding:12px 16px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Studio status</h1>
+  <span class="mute" id="checked"></span>
+  <button id="refresh" type="button">Refresh</button>
+  <button id="gear" type="button">Settings</button>
+</header>
+
+<section id="setup" class="card" hidden>
+  <form id="form">
+    <div class="mute">Use a fine-grained GitHub token with read-only Actions access to the repo. It stays in this browser only.</div>
+    <div><label for="repo">Repo</label><input id="repo" autocomplete="off" spellcheck="false" placeholder="owner/name"></div>
+    <div><label for="token">Token</label><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button type="submit">Save</button><button type="button" id="forget">Forget token</button></div>
+  </form>
+</section>
+
+<div id="out"></div>
+</main>
+
+<script>
+{
+const DEFAULT_REPO = '';
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){ try { return localStorage.getItem(k) || ''; } catch { return mem[k] || ''; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch { mem[k] = v; } },
+  del(k){ try { localStorage.removeItem(k); } catch { delete mem[k]; } }
+};
+const mem = {};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let timer = null, busy = false;
+
+function ago(iso){
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  if (s < 60) return Math.round(s) + 's ago';
+  if (s < 3600) return Math.round(s/60) + 'm ago';
+  if (s < 86400) return Math.round(s/3600) + 'h ago';
+  return Math.round(s/86400) + 'd ago';
+}
+function dur(r){
+  const end = r.status === 'completed' ? new Date(r.updated_at) : Date.now();
+  const s = Math.max(0, Math.round((end - new Date(r.run_started_at || r.created_at)) / 1000));
+  return s < 60 ? s + 's' : Math.floor(s/60) + 'm ' + (s%60) + 's';
+}
+function state(r){
+  if (r.status !== 'completed') return 'run';
+  if (r.conclusion === 'success') return 'ok';
+  if (['skipped','neutral'].includes(r.conclusion)) return 'idle';
+  return 'bad';
+}
+function label(r){
+  const st = state(r);
+  if (st === 'run') return (r.status === 'queued' || r.status === 'waiting' ? 'Queued' : 'Running') + ' · ' + dur(r);
+  if (st === 'ok') return 'Passed · ' + dur(r);
+  if (st === 'idle') return r.conclusion;
+  return (r.conclusion === 'cancelled' ? 'Cancelled' : 'Failed') + ' · ' + dur(r);
+}
+
+async function gh(path){
+  const res = await fetch('https://api.github.com/repos/' + store.get('repo') + path, {
+    headers: { 'Accept': 'application/vnd.github+json', 'Authorization': 'Bearer ' + store.get('token'), 'X-GitHub-Api-Version': '2022-11-28' },
+    cache: 'no-store'
+  });
+  if (res.status === 401) throw new Error('GitHub rejected the token. It may have expired. Open Settings to replace it.');
+  if (res.status === 403 || res.status === 404) throw new Error('No access to ' + store.get('repo') + '. Check that the token includes this repo with Actions read access.');
+  if (!res.ok) throw new Error('GitHub returned ' + res.status + '.');
+  return res.json();
+}
+
+function latestPerWorkflow(runs){
+  const seen = new Map();
+  for (const r of runs) if (!seen.has(r.workflow_id)) seen.set(r.workflow_id, r);
+  return [...seen.values()].sort((a,b) => a.name.localeCompare(b.name));
+}
+
+function row(r, fails){
+  const msg = (r.head_commit?.message || r.display_title || '').split('\n')[0];
+  const f = fails[r.id];
+  return `<a class="row" href="${esc(r.html_url)}" target="_blank" rel="noopener">
+    <span class="dot ${state(r)}"></span>
+    <span><span class="name">${esc(r.name)}</span> <span class="mute">${esc(label(r))}</span>
+      <span class="sub" style="display:block">${esc(r.head_sha.slice(0,7))} ${esc(msg)}</span></span>
+    <span class="when">${esc(ago(r.created_at))}</span>
+    ${f ? `<span class="fail">${esc(f)}</span>` : ''}
+  </a>`;
+}
+
+async function failNotes(runs){
+  const notes = {};
+  await Promise.all(runs.filter(r => state(r) === 'bad' && r.conclusion !== 'cancelled').map(async r => {
+    try {
+      const j = await gh('/actions/runs/' + r.id + '/jobs?per_page=50');
+      const bits = [];
+      for (const job of j.jobs || []) {
+        if (job.conclusion !== 'failure') continue;
+        const step = (job.steps || []).find(s => s.conclusion === 'failure');
+        bits.push(job.name + (step ? ' → ' + step.name : ''));
+      }
+      if (bits.length) notes[r.id] = 'Failed at: ' + bits.join('; ');
+    } catch {}
+  }));
+  return notes;
+}
+
+function banner(mainRuns){
+  if (!mainRuns.length) return `<div class="card banner"><b>No runs on main yet</b></div>`;
+  const sha = mainRuns[0].head_sha;
+  const forSha = latestPerWorkflow(mainRuns.filter(r => r.head_sha === sha));
+  const sts = forSha.map(state);
+  const short = esc(sha.slice(0,7));
+  if (sts.includes('bad')) return `<div class="card banner bad"><b>main is failing</b><span class="mute">Commit ${short}: don't deploy until it's fixed.</span></div>`;
+  if (sts.includes('run')) {
+    const left = forSha.filter(r => state(r) === 'run').map(r => r.name).join(', ');
+    return `<div class="card banner run"><b>Still working on main</b><span class="mute">Commit ${short}: waiting on ${esc(left)}.</span></div>`;
+  }
+  return `<div class="card banner ok"><b>main is green. Ready to deploy.</b><span class="mute">Commit ${short} passed every check.</span></div>`;
+}
+
+async function load(){
+  if (busy) return;
+  if (!store.get('token') || !store.get('repo')) { showSetup(true); $('out').innerHTML = ''; $('checked').textContent = ''; return; }
+  busy = true; $('refresh').textContent = 'Checking…';
+  try {
+    const data = await gh('/actions/runs?per_page=60');
+    const runs = (data.workflow_runs || []).filter(r => r.event !== 'dynamic');
+    const main = runs.filter(r => r.head_branch === 'main');
+    const mainLatest = latestPerWorkflow(main);
+    const branches = new Map();
+    for (const r of runs) {
+      if (r.head_branch === 'main') continue;
+      if (!branches.has(r.head_branch)) branches.set(r.head_branch, []);
+      branches.get(r.head_branch).push(r);
+    }
+    const recentBranches = [...branches.entries()].slice(0, 5);
+    const toCheck = [...mainLatest, ...recentBranches.flatMap(([,rs]) => latestPerWorkflow(rs))];
+    const fails = await failNotes(toCheck);
+
+    let html = banner(main);
+    html += `<h2>main</h2><div class="card">${mainLatest.map(r => row(r, fails)).join('') || '<div class="err">No runs.</div>'}</div>`;
+    if (recentBranches.length) {
+      html += `<h2>Branches and PRs</h2><div class="card">` + recentBranches.map(([b, rs]) => {
+        const pr = rs.find(r => r.pull_requests?.length)?.pull_requests[0];
+        return `<div class="group"><div class="branch">${esc(b)}${pr ? ` <span class="mute">PR #${esc(pr.number)}</span>` : ''}</div>${latestPerWorkflow(rs).map(r => row(r, fails)).join('')}</div>`;
+      }).join('') + `</div>`;
+    }
+    html += `<h2>Recent runs</h2><div class="card">${runs.slice(0, 12).map(r => row(r, {})).join('')}</div>`;
+    $('out').innerHTML = html;
+    $('checked').textContent = 'Checked ' + new Date().toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+    schedule(runs.slice(0, 20).some(r => state(r) === 'run') ? 20000 : 60000);
+  } catch (e) {
+    $('out').innerHTML = `<div class="card err">${esc(e.message || 'Could not reach GitHub.')}</div>`;
+    schedule(60000);
+  } finally {
+    busy = false; $('refresh').textContent = 'Refresh';
+  }
+}
+
+function schedule(ms){ clearTimeout(timer); if (!document.hidden) timer = setTimeout(load, ms); }
+function showSetup(on){ $('setup').hidden = !on; if (on) { $('repo').value = store.get('repo') || DEFAULT_REPO; $('token').value = ''; } }
+
+$('form').addEventListener('submit', e => {
+  e.preventDefault();
+  store.set('repo', $('repo').value.trim() || DEFAULT_REPO);
+  const t = $('token').value.trim();
+  if (t) store.set('token', t);
+  showSetup(false); load();
+});
+$('forget').addEventListener('click', () => { store.del('token'); showSetup(true); $('out').innerHTML = ''; });
+$('gear').addEventListener('click', () => showSetup($('setup').hidden));
+$('refresh').addEventListener('click', load);
+document.addEventListener('visibilitychange', () => { if (document.hidden) clearTimeout(timer); else load(); });
+load();
+}
+</script>
+</body>
+</html>
